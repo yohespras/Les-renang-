@@ -11,6 +11,10 @@ import {
   SessionCompletionNotification,
 } from '../../types';
 import { ROLE_LABELS, OFFICIAL_BANK_ACCOUNTS, INITIAL_PRICING_PACKAGES, getEffectiveStudentQuota } from '../../data/mockData';
+import {
+  getStudentCycleSummary,
+  resolvePaymentCycleQuota,
+} from '../../services/paymentCycleUtils';
 import { BarcodeCard } from '../BarcodeCard';
 import {
   Waves,
@@ -251,23 +255,32 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const activeSelectedPackage =
     effectivePackages.find((p) => p.id === selectedPackageId) || studentPackage;
 
-  // Quota calculation - Selaras dengan kelas renang & absensi
-  const totalQuota = getEffectiveStudentQuota(student, effectivePackages);
-  const actualAttended = attendances.filter((a) => a.status === 'hadir' || !a.status).length;
-  const usedSessions =
-    typeof student.manualExecutedSessions === 'number'
-      ? Math.max(actualAttended, student.manualExecutedSessions)
-      : actualAttended;
-  const remainingQuota = Math.max(0, totalQuota - usedSessions);
-  const isQuotaDepleted = remainingQuota <= 0;
-  const quotaPercent = Math.min(100, Math.round((usedSessions / totalQuota) * 100));
-
   // Filter pembayaran khusus murid yang sedang login ini
   const studentPayments = payments.filter(
     (p) =>
       p.studentId === student.id ||
       (p.studentName && p.studentName.trim().toLowerCase() === student.name.trim().toLowerCase())
   );
+
+  // Per-invoice isolated billing cycle & active period calculation
+  const cycleSummary = getStudentCycleSummary(
+    student,
+    studentPayments,
+    attendances,
+    effectivePackages
+  );
+  const totalQuota = cycleSummary.activeCycleQuota;
+  const usedSessions = cycleSummary.activeCycleUsed;
+  const remainingQuota = cycleSummary.activeCycleRemaining;
+  const totalRemainingAll = cycleSummary.totalRemainingAllTime;
+  const isQuotaDepleted = cycleSummary.isActiveCycleDepleted;
+  const quotaPercent =
+    totalQuota > 0 ? Math.min(100, Math.round((usedSessions / totalQuota) * 100)) : 0;
+  const activeCycleStudentForCard: Student = {
+    ...student,
+    totalQuota: cycleSummary.activeCycleQuota,
+    remainingQuota: cycleSummary.activeCycleRemaining,
+  };
 
   // Check if there is an unverified pending payment with proof uploaded specifically for this student
   const pendingProofPayment = studentPayments.find(
@@ -839,14 +852,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     style={{ width: `${100 - quotaPercent}%` }}
                   ></div>
                 </div>
-                <div className="flex items-center justify-between mt-2">
+                <div className="flex items-center justify-between mt-2 gap-2">
                   <span className="text-[10px] text-slate-400">
-                    {usedSessions} sesi sudah dihadiri
+                    {usedSessions} sesi hadir {cycleSummary.activeCycle ? `(Periode #${cycleSummary.activeCycleNumber})` : ''}
+                    {cycleSummary.upcomingPaidSessionsCount > 0 && (
+                      <span className="text-cyan-600 dark:text-cyan-400 font-bold ml-1">
+                        • +{cycleSummary.upcomingPaidSessionsCount} sesi baru siap
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"
                     onClick={() => setShowPaymentModal(true)}
-                    className="text-[11px] font-bold text-cyan-600 dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
+                    className="text-[11px] font-bold text-cyan-600 dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
                   >
                     <span>+ Perpanjang</span>
                   </button>
@@ -858,18 +876,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
               <div>
                 <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                  Total Kehadiran Masuk
+                  Kehadiran Masuk {cycleSummary.activeCycle ? `(Periode #${cycleSummary.activeCycleNumber})` : ''}
                 </span>
                 <div className="flex items-baseline gap-2 mt-2">
                   <span className="text-3xl font-extrabold text-emerald-600 dark:text-emerald-400">
-                    {attendances.length}
+                    {usedSessions}
                   </span>
-                  <span className="text-xs font-bold text-slate-400">Kali Hadir</span>
+                  <span className="text-xs font-bold text-slate-400">
+                    / {totalQuota} Kali Hadir
+                  </span>
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 mt-4 flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                Semua terverifikasi barcode
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>
+                  {cycleSummary.totalExecutedAllTime !== usedSessions
+                    ? `Total riwayat: ${cycleSummary.totalExecutedAllTime}x hadir`
+                    : 'Semua terverifikasi barcode'}
+                </span>
               </p>
             </div>
 
@@ -880,13 +904,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   Status Iuran / SPP
                 </span>
                 <div className="mt-2">
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs font-extrabold">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Lunas Aktif
-                  </span>
+                  {isQuotaDepleted ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-extrabold">
+                      <AlertCircle className="w-3.5 h-3.5" /> Perlu Perpanjangan
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs font-extrabold">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Lunas Aktif ({totalRemainingAll} Sisa)
+                    </span>
+                  )}
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 mt-4">
-                Total {payments.length} transaksi tercatat
+                Total {studentPayments.length} transaksi tercatat
               </p>
             </div>
 
@@ -1024,7 +1054,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   Tunjukkan barcode ini ke pelatih di tepi kolam
                 </p>
                 <div className="w-full flex justify-center">
-                  <BarcodeCard student={student} standalone={true} academyProfile={academyProfile} />
+                  <BarcodeCard student={activeCycleStudentForCard} standalone={true} academyProfile={academyProfile} />
                 </div>
               </div>
             </div>
@@ -1516,33 +1546,40 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-800 dark:text-slate-200">
-                    {recentPayments.map((p) => (
+                    {recentPayments.map((p) => {
+                      const alloc = cycleSummary.allocationByPaymentId[p.id];
+                      const fallbackSessions = resolvePaymentCycleQuota(p, student, effectivePackages);
+
+                      return (
                       <tr key={p.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
                         <td className={`py-3.5 px-4 font-mono font-bold ${roleMeta.accentText}`}>
-                          {p.invoiceNumber}
+                          <div>{p.invoiceNumber}</div>
+                          {alloc && (
+                            <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[9px] font-sans font-extrabold text-slate-600 dark:text-slate-300">
+                              Periode #{alloc.cycleNumber}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3.5 px-4 font-semibold">
                           <div>
                             <span>{p.packageName}</span>
-                            {p.sessionsToAdd && (
-                              <span className="block text-[10px] text-cyan-600 dark:text-cyan-400 font-bold">
-                                +{p.sessionsToAdd} Sesi Latihan
-                              </span>
-                            )}
+                            <span className="block text-[10px] text-cyan-600 dark:text-cyan-400 font-bold">
+                              +{alloc ? alloc.cycleQuota : fallbackSessions} Sesi Latihan
+                            </span>
                           </div>
                         </td>
 
-                        {/* Total Masuk Latihan & Status Sesi */}
+                        {/* Total Masuk Latihan & Status Sesi (Terisolasi Per Periode Pembayaran) */}
                         <td className="py-3.5 px-4">
-                          {p.status === 'lunas' ? (
-                            <div className="space-y-1.5 min-w-[170px]">
+                          {p.status === 'lunas' && alloc ? (
+                            <div className="space-y-1.5 min-w-[185px]">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1">
                                   <CalendarCheck className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span>Sudah Masuk: {usedSessions}x Latihan</span>
+                                  <span>Sudah Masuk: {alloc.usedSessions}x Latihan</span>
                                 </span>
                                 <span className="font-mono text-[10px] text-slate-500 font-bold">
-                                  {usedSessions} / {totalQuota}
+                                  {alloc.usedSessions} / {alloc.cycleQuota}
                                 </span>
                               </div>
 
@@ -1550,29 +1587,36 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                               <div className="w-full bg-slate-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
                                 <div
                                   className={`h-full rounded-full transition-all duration-500 ${
-                                    isQuotaDepleted
+                                    alloc.isCompleted
                                       ? 'bg-rose-500'
+                                      : alloc.isNewPeriod
+                                      ? 'bg-cyan-500'
                                       : 'bg-gradient-to-r from-emerald-500 to-cyan-500'
                                   }`}
-                                  style={{ width: `${quotaPercent}%` }}
+                                  style={{ width: `${alloc.percentUsed}%` }}
                                 />
                               </div>
 
-                              {isQuotaDepleted ? (
+                              {alloc.isCompleted ? (
                                 <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 font-extrabold text-[10px] border border-rose-500/30">
                                   <AlertCircle className="w-3 h-3" />
-                                  <span>Pertemuan Selesai (Habis)</span>
+                                  <span>Pertemuan Selesai (Terpenuhi)</span>
                                 </div>
+                              ) : alloc.isNewPeriod ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold border border-cyan-500/20">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>{alloc.remainingSessions} Sesi Tersisa • Periode Baru</span>
+                                </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
                                   <CheckCircle2 className="w-3 h-3" />
-                                  <span>{remainingQuota} Sesi Tersisa</span>
+                                  <span>{alloc.remainingSessions} Sesi Tersisa • Periode Aktif</span>
                                 </span>
                               )}
                             </div>
                           ) : (
                             <div className="text-[10px] text-amber-600 font-bold bg-amber-500/10 px-2 py-1 rounded-lg border border-amber-500/20 w-fit">
-                              Menunggu Bayar (+{p.sessionsToAdd || 12} Sesi Baru)
+                              Menunggu Bayar (+{fallbackSessions} Sesi Baru)
                             </div>
                           )}
                         </td>
@@ -1618,7 +1662,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                           )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1646,7 +1691,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
 
             <div className="max-w-md w-full">
-              <BarcodeCard student={student} standalone={true} academyProfile={academyProfile} />
+              <BarcodeCard student={activeCycleStudentForCard} standalone={true} academyProfile={academyProfile} />
             </div>
           </div>
         </div>

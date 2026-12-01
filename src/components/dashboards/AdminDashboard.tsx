@@ -24,6 +24,10 @@ import {
 import { compressAndResizeImage } from '../../services/imageUtils';
 import { maskPhone, maskParentName, maskBirthDate } from '../../services/privacyUtils';
 import {
+  getStudentCycleSummary,
+  resolvePaymentCycleQuota,
+} from '../../services/paymentCycleUtils';
+import {
   ROLE_LABELS,
   INITIAL_REVENUE_TREND,
   INITIAL_PRICING_PACKAGES,
@@ -334,6 +338,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     invoiceNumber: '',
     studentId: '',
     packageName: '',
+    sessionsToAdd: 8,
     amount: 0,
     paymentDate: '',
     paymentMethod: 'Transfer Bank' as 'Transfer Bank' | 'QRIS' | 'Tunai di Kolam' | 'Kartu Debit',
@@ -386,7 +391,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newPaymentData, setNewPaymentData] = useState({
     studentId: students[0]?.id || '',
     packageName: 'Iuran Bulanan Kelas Dasar (8 Pertemuan)',
+    sessionsToAdd: 8,
     amount: 350000,
+    paymentDate: new Date().toISOString().split('T')[0],
     paymentMethod: 'Transfer Bank' as 'Transfer Bank' | 'QRIS' | 'Tunai di Kolam' | 'Kartu Debit',
     status: 'lunas' as 'lunas' | 'menunggu' | 'jatuh_tempo',
     notes: '',
@@ -987,10 +994,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEditingStudent(null);
   };
 
+  const handleOpenAddPaymentModal = () => {
+    const defaultSt = students[0];
+    const effectivePkgs =
+      pricingPackages && pricingPackages.length > 0 ? pricingPackages : INITIAL_PRICING_PACKAGES;
+    const matchedPkg = defaultSt
+      ? effectivePkgs.find((p) => p.roleClass === defaultSt.roleClass)
+      : effectivePkgs[0];
+    const defaultSessions = defaultSt
+      ? matchedPkg?.sessionsCount || getClassDefaultQuota(defaultSt.roleClass, effectivePkgs)
+      : 8;
+
+    setNewPaymentData({
+      studentId: defaultSt?.id || '',
+      packageName:
+        matchedPkg?.packageName ||
+        (defaultSt
+          ? `Iuran Bulanan ${ROLE_LABELS[defaultSt.roleClass]?.title || defaultSt.roleClass} (${defaultSessions} Pertemuan)`
+          : 'Iuran Bulanan Kelas Dasar (8 Pertemuan)'),
+      sessionsToAdd: defaultSessions,
+      amount: matchedPkg?.price || 350000,
+      paymentDate: todayStr,
+      paymentMethod: 'Transfer Bank',
+      status: 'lunas',
+      notes: '',
+    });
+    setShowAddPaymentModal(true);
+  };
+
   const handleCreatePaymentSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const st = students.find((s) => s.id === newPaymentData.studentId) || students[0];
     if (!st) return;
+
+    const chosenDate = newPaymentData.paymentDate || todayStr;
+    const resolvedSessions =
+      Math.max(1, Number(newPaymentData.sessionsToAdd)) ||
+      getClassDefaultQuota(st.roleClass, pricingPackages);
 
     const newPay: PaymentRecord = {
       id: `pay-${Date.now()}`,
@@ -999,9 +1039,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       studentName: st.name,
       roleClass: st.roleClass,
       packageName: newPaymentData.packageName,
+      sessionsToAdd: resolvedSessions,
       amount: Number(newPaymentData.amount),
-      paymentDate: todayStr,
-      dueDate: todayStr,
+      paymentDate: chosenDate,
+      dueDate: chosenDate,
       paymentMethod: newPaymentData.paymentMethod,
       status: newPaymentData.status,
       notes: newPaymentData.notes || 'Pembayaran dicatat admin',
@@ -1014,12 +1055,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Edit & Delete Payment Handlers
   const handleOpenEditPayment = (payment: PaymentRecord) => {
+    const st = students.find((s) => s.id === payment.studentId);
     setEditingPayment(payment);
     setEditPaymentData({
       id: payment.id,
       invoiceNumber: payment.invoiceNumber,
       studentId: payment.studentId,
       packageName: payment.packageName,
+      sessionsToAdd: resolvePaymentCycleQuota(payment, st, pricingPackages),
       amount: payment.amount,
       paymentDate: payment.paymentDate,
       paymentMethod: payment.paymentMethod,
@@ -1040,6 +1083,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       studentName: st ? st.name : editingPayment.studentName,
       roleClass: st ? st.roleClass : editingPayment.roleClass,
       packageName: editPaymentData.packageName,
+      sessionsToAdd: Math.max(1, Number(editPaymentData.sessionsToAdd) || 8),
       amount: Number(editPaymentData.amount),
       paymentDate: editPaymentData.paymentDate || todayStr,
       paymentMethod: editPaymentData.paymentMethod,
@@ -1759,9 +1803,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {students.map((st) => {
-                const effectiveTotal = getEffectiveStudentQuota(st, pricingPackages);
-                const executedCount = getStudentExecutedAttendance(st);
-                const remaining = Math.max(0, effectiveTotal - executedCount);
+                const summary = getStudentCycleSummary(st, payments, attendances, pricingPackages);
+                const effectiveTotal = summary.activeCycleQuota;
+                const executedCount = summary.activeCycleUsed;
+                const remaining = summary.activeCycleRemaining;
                 const percent = effectiveTotal > 0 ? Math.min(100, Math.round((executedCount / effectiveTotal) * 100)) : 0;
                 const roleMeta = ROLE_LABELS[st.roleClass];
 
@@ -2049,9 +2094,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               })
               .map((st) => {
                 const roleMeta = ROLE_LABELS[st.roleClass];
-                const effectiveTotal = getEffectiveStudentQuota(st, pricingPackages);
-                const executedCount = getStudentExecutedAttendance(st);
-                const remainingCount = Math.max(0, effectiveTotal - executedCount);
+                const summary = getStudentCycleSummary(st, payments, attendances, pricingPackages);
+                const effectiveTotal = summary.activeCycleQuota;
+                const executedCount = summary.activeCycleUsed;
+                const remainingCount = summary.activeCycleRemaining;
                 const quotaPercent = effectiveTotal > 0 ? Math.min(100, Math.round((executedCount / effectiveTotal) * 100)) : 0;
                 return (
                   <div
@@ -2723,15 +2769,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       return matchSearch && matchClass;
                     })
                     .map((st) => {
-                      const effectiveTotalQuota = getEffectiveStudentQuota(st, pricingPackages);
-                      const executedCount = getStudentExecutedAttendance(st);
-                      const remainingCount = Math.max(0, effectiveTotalQuota - executedCount);
+                      const summary = getStudentCycleSummary(st, payments, attendances, pricingPackages);
+                      const effectiveTotalQuota = summary.activeCycleQuota;
+                      const executedCount = summary.activeCycleUsed;
+                      const remainingCount = summary.activeCycleRemaining;
                       const percent =
                         effectiveTotalQuota > 0
                           ? Math.min(100, Math.round((executedCount / effectiveTotalQuota) * 100))
                           : 0;
                       const roleMeta = ROLE_LABELS[st.roleClass];
-                      const isCompleted = remainingCount <= 0 || executedCount >= effectiveTotalQuota;
+                      const isCompleted = summary.isActiveCycleDepleted;
 
                       return (
                         <tr
@@ -3447,12 +3494,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Notifikasi Siswa Yang Telah Menyelesaikan Sesi Pertemuan (Kuota Habis) */}
           {(() => {
-            const finishedStudents = students.filter((s) => {
-              const total = getEffectiveStudentQuota(s, pricingPackages);
-              const executed = getStudentExecutedAttendance(s);
-              const rem = Math.max(0, total - executed);
-              return (s.remainingQuota !== undefined && s.remainingQuota <= 0) || rem <= 0 || executed >= total;
-            });
+            const finishedStudents = students.filter(
+              (s) =>
+                getStudentCycleSummary(s, payments, attendances, pricingPackages).isActiveCycleDepleted
+            );
             if (finishedStudents.length === 0) return null;
 
             return (
@@ -3475,8 +3520,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
                       {finishedStudents.map((st) => {
-                        const total = getEffectiveStudentQuota(st, pricingPackages);
-                        const executed = getStudentExecutedAttendance(st);
+                        const summary = getStudentCycleSummary(st, payments, attendances, pricingPackages);
                         return (
                           <span
                             key={st.id}
@@ -3485,7 +3529,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
                             <span>{st.name}</span>
                             <span className="text-[10px] font-mono text-rose-600 dark:text-rose-400 font-extrabold">
-                              ({executed}/{total} Sesi Selesai)
+                              ({summary.activeCycleUsed}/{summary.activeCycleQuota} Sesi Selesai)
                             </span>
                           </span>
                         );
@@ -3505,7 +3549,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowAddPaymentModal(true)}
+                    onClick={handleOpenAddPaymentModal}
                     className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-md shadow-rose-600/30 transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5"
                   >
                     <Plus className="w-4 h-4" />
@@ -3664,7 +3708,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
 
               <button
-                onClick={() => setShowAddPaymentModal(true)}
+                onClick={handleOpenAddPaymentModal}
                 className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md shadow-emerald-600/20 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
@@ -3714,44 +3758,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <td className="py-3.5 px-4 font-medium text-slate-600 dark:text-slate-300">
                           <div>
                             <span className="font-semibold">{p.packageName}</span>
-                            {p.sessionsToAdd && (
-                              <span className="block text-[10px] text-cyan-600 dark:text-cyan-400 font-bold">
-                                +{p.sessionsToAdd} Sesi
-                              </span>
-                            )}
+                            {(() => {
+                              const st = students.find((s) => s.id === p.studentId);
+                              const q = resolvePaymentCycleQuota(p, st, pricingPackages);
+                              return (
+                                <span className="block text-[10px] text-cyan-600 dark:text-cyan-400 font-bold">
+                                  +{q} Sesi
+                                </span>
+                              );
+                            })()}
                           </div>
                         </td>
 
-                        {/* Sesi Latihan (Masuk / Total) & Notifikasi Selesai */}
+                        {/* Sesi Latihan (Masuk / Total) & Status Periode Pembayaran */}
                         <td className="py-3.5 px-4">
                           {(() => {
                             const st = students.find((s) => s.id === p.studentId);
                             if (!st) {
                               return <span className="text-slate-400 font-mono text-[10px]">-</span>;
                             }
-                            const executed = getStudentExecutedAttendance(st);
-                            const total = getEffectiveStudentQuota(st, pricingPackages);
-                            const remaining = Math.max(0, total - executed);
-                            const isFinished = remaining <= 0 || executed >= total;
-                            const percent = Math.min(100, Math.round((executed / total) * 100));
+                            const summary = getStudentCycleSummary(
+                              st,
+                              payments,
+                              attendances,
+                              pricingPackages
+                            );
+                            const alloc = summary.allocationByPaymentId[p.id];
+                            const fallbackSessions = resolvePaymentCycleQuota(p, st, pricingPackages);
 
-                            if (p.status !== 'lunas') {
+                            if (p.status !== 'lunas' || !alloc) {
                               return (
                                 <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
-                                  Menunggu Bayar (+{p.sessionsToAdd || 12} Sesi)
+                                  Menunggu Bayar (+{fallbackSessions} Sesi Baru)
                                 </span>
                               );
                             }
 
                             return (
-                              <div className="space-y-1 min-w-[150px]">
+                              <div className="space-y-1 min-w-[175px]">
                                 <div className="flex items-center justify-between text-[11px]">
                                   <span className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1">
                                     <CalendarCheck className="w-3.5 h-3.5 text-emerald-500" />
-                                    <span>Masuk: {executed}x Latihan</span>
+                                    <span>
+                                      Periode #{alloc.cycleNumber}: {alloc.usedSessions}x Masuk
+                                    </span>
                                   </span>
                                   <span className="font-mono text-[10px] text-slate-500 font-bold">
-                                    {executed}/{total}
+                                    {alloc.usedSessions}/{alloc.cycleQuota}
                                   </span>
                                 </div>
 
@@ -3759,21 +3812,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <div className="w-full bg-slate-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
                                   <div
                                     className={`h-full rounded-full transition-all duration-300 ${
-                                      isFinished ? 'bg-rose-500' : 'bg-emerald-500'
+                                      alloc.isCompleted
+                                        ? 'bg-rose-500'
+                                        : alloc.isNewPeriod
+                                        ? 'bg-cyan-500'
+                                        : 'bg-emerald-500'
                                     }`}
-                                    style={{ width: `${percent}%` }}
+                                    style={{ width: `${alloc.percentUsed}%` }}
                                   />
                                 </div>
 
-                                {isFinished ? (
+                                {alloc.isCompleted ? (
                                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 font-extrabold text-[10px] border border-rose-500/30">
                                     <AlertCircle className="w-3 h-3 text-rose-500" />
-                                    <span>Pertemuan Selesai (Habis)</span>
+                                    <span>Pertemuan Selesai (Terpenuhi)</span>
+                                  </span>
+                                ) : alloc.isNewPeriod ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 font-bold text-[10px] border border-cyan-500/20">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>{alloc.remainingSessions} Sesi Tersisa • Periode Baru</span>
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
                                     <CheckCircle2 className="w-3 h-3" />
-                                    <span>{remaining} Sesi Tersisa</span>
+                                    <span>{alloc.remainingSessions} Sesi Tersisa • Aktif</span>
                                   </span>
                                 )}
                               </div>
@@ -3839,7 +3901,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 title="Verifikasi dan Tambah Kuota Pertemuan"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Verifikasi (+{p.sessionsToAdd || 12})</span>
+                                <span>
+                                  Verifikasi (+
+                                  {resolvePaymentCycleQuota(
+                                    p,
+                                    students.find((s) => s.id === p.studentId),
+                                    pricingPackages
+                                  )}
+                                  )
+                                </span>
                               </button>
                             )}
                             <button
@@ -3883,6 +3953,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <SessionNotificationManager
           students={students}
           attendances={attendances}
+          payments={payments}
           pricingPackages={pricingPackages}
           notifications={notifications}
           bankAccounts={bankAccounts}
@@ -6332,7 +6403,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <label className="font-semibold text-slate-700 dark:text-slate-300">Pilih Siswa</label>
                 <select
                   value={newPaymentData.studentId}
-                  onChange={(e) => setNewPaymentData({ ...newPaymentData, studentId: e.target.value })}
+                  onChange={(e) => {
+                    const chosenId = e.target.value;
+                    const chosenSt = students.find((s) => s.id === chosenId);
+                    const pkgs =
+                      pricingPackages && pricingPackages.length > 0
+                        ? pricingPackages
+                        : INITIAL_PRICING_PACKAGES;
+                    const matchedPkg = chosenSt
+                      ? pkgs.find((p) => p.roleClass === chosenSt.roleClass)
+                      : undefined;
+                    const defSessions = chosenSt
+                      ? matchedPkg?.sessionsCount || getClassDefaultQuota(chosenSt.roleClass, pkgs)
+                      : 8;
+                    setNewPaymentData({
+                      ...newPaymentData,
+                      studentId: chosenId,
+                      packageName:
+                        matchedPkg?.packageName ||
+                        (chosenSt
+                          ? `Iuran Bulanan ${ROLE_LABELS[chosenSt.roleClass]?.title || chosenSt.roleClass} (${defSessions} Pertemuan)`
+                          : newPaymentData.packageName),
+                      sessionsToAdd: defSessions,
+                      amount: matchedPkg?.price || newPaymentData.amount,
+                    });
+                  }}
                   className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700"
                 >
                   {students.map((s) => (
@@ -6351,6 +6446,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     value={newPaymentData.amount}
                     onChange={(e) => setNewPaymentData({ ...newPaymentData, amount: Number(e.target.value) })}
                     className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">Jumlah Pertemuan (+Sesi)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    required
+                    value={newPaymentData.sessionsToAdd}
+                    onChange={(e) =>
+                      setNewPaymentData({ ...newPaymentData, sessionsToAdd: Number(e.target.value) || 1 })
+                    }
+                    className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-bold font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">Tanggal Bayar</label>
+                  <input
+                    type="date"
+                    required
+                    value={newPaymentData.paymentDate}
+                    onChange={(e) => setNewPaymentData({ ...newPaymentData, paymentDate: e.target.value })}
+                    className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-mono"
                   />
                 </div>
 
@@ -6377,6 +6500,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onChange={(e) => setNewPaymentData({ ...newPaymentData, packageName: e.target.value })}
                   className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700"
                 />
+              </div>
+
+              <div>
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Status Pembayaran</label>
+                <select
+                  value={newPaymentData.status}
+                  onChange={(e: any) => setNewPaymentData({ ...newPaymentData, status: e.target.value })}
+                  className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-bold"
+                >
+                  <option value="lunas">LUNAS (Aktifkan Periode Pertemuan)</option>
+                  <option value="menunggu">MENUNGGU PEMBAYARAN</option>
+                </select>
               </div>
 
               <div className="flex justify-end gap-3 pt-3 border-t dark:border-slate-800">
@@ -6443,15 +6578,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </select>
               </div>
 
-              <div>
-                <label className="font-semibold text-slate-700 dark:text-slate-300">Paket / Keterangan Pembayaran</label>
-                <input
-                  type="text"
-                  required
-                  value={editPaymentData.packageName}
-                  onChange={(e) => setEditPaymentData({ ...editPaymentData, packageName: e.target.value })}
-                  className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-semibold"
-                />
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">Paket / Keterangan Pembayaran</label>
+                  <input
+                    type="text"
+                    required
+                    value={editPaymentData.packageName}
+                    onChange={(e) => setEditPaymentData({ ...editPaymentData, packageName: e.target.value })}
+                    className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">Jml Pertemuan</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    required
+                    value={editPaymentData.sessionsToAdd}
+                    onChange={(e) =>
+                      setEditPaymentData({ ...editPaymentData, sessionsToAdd: Number(e.target.value) || 1 })
+                    }
+                    className="w-full mt-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border rounded-xl dark:border-slate-700 font-bold font-mono"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -8168,20 +8319,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </span>
               </div>
 
-              {/* Status Sesi Pertemuan Siswa */}
+              {/* Status Sesi Pertemuan Siswa (Sesuai Periode Invoice Ini) */}
               {(() => {
                 const st = students.find((s) => s.id === selectedReceipt.studentId);
                 if (!st) return null;
-                const executed = getStudentExecutedAttendance(st);
-                const total = getEffectiveStudentQuota(st, pricingPackages);
-                const remaining = Math.max(0, total - executed);
-                const isFinished = remaining <= 0 || executed >= total;
+                const summary = getStudentCycleSummary(st, payments, attendances, pricingPackages);
+                const alloc = summary.allocationByPaymentId[selectedReceipt.id];
+                const executed = alloc ? alloc.usedSessions : summary.activeCycleUsed;
+                const total = alloc ? alloc.cycleQuota : resolvePaymentCycleQuota(selectedReceipt, st, pricingPackages);
+                const remaining = alloc ? alloc.remainingSessions : Math.max(0, total - executed);
+                const isFinished = alloc ? alloc.isCompleted : remaining <= 0 || executed >= total;
                 return (
                   <div className="pt-2 mt-1 border-t border-dashed border-slate-200 space-y-1.5">
                     <div className="flex justify-between items-center py-0.5">
                       <span className="text-slate-500 flex items-center gap-1 font-semibold">
                         <CalendarCheck className="w-3.5 h-3.5 text-emerald-500" />
-                        <span>Total Masuk Latihan:</span>
+                        <span>
+                          Total Masuk {alloc ? `(Periode #${alloc.cycleNumber})` : ''}:
+                        </span>
                       </span>
                       <span className="font-mono font-black text-slate-900">
                         {executed}x Latihan <span className="text-slate-400 font-normal">/ {total} Sesi</span>
@@ -8192,7 +8347,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {isFinished ? (
                         <span className="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-600 font-black text-[10px] flex items-center gap-1">
                           <AlertCircle className="w-3 h-3 text-rose-500" />
-                          <span>Pertemuan Selesai (Kuota Habis)</span>
+                          <span>Pertemuan Selesai (Terpenuhi)</span>
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-600 font-bold text-[10px] flex items-center gap-1">
@@ -8477,7 +8632,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {viewingAdminProof.packageName}
                   </p>
                   <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-extrabold">
-                    +{viewingAdminProof.sessionsToAdd || 12} Sesi Latihan
+                    +
+                    {resolvePaymentCycleQuota(
+                      viewingAdminProof,
+                      students.find((s) => s.id === viewingAdminProof.studentId),
+                      pricingPackages
+                    )}{' '}
+                    Sesi Latihan
                   </span>
                 </div>
 
@@ -8586,7 +8747,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-lg shadow-emerald-600/25 flex items-center gap-1.5 transition-all cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>Verifikasi & Tambah +{viewingAdminProof.sessionsToAdd || 12} Kuota Sesi</span>
+                        <span>
+                          Verifikasi & Tambah +
+                          {resolvePaymentCycleQuota(
+                            viewingAdminProof,
+                            students.find((s) => s.id === viewingAdminProof.studentId),
+                            pricingPackages
+                          )}{' '}
+                          Kuota Sesi
+                        </span>
                       </button>
                     </>
                   ) : (

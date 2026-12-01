@@ -10,6 +10,7 @@ import {
   SessionCompletionNotification,
   BankAccountInfo,
   AcademyProfile,
+  PaymentRecord,
 } from '../../types';
 import {
   ScanLine,
@@ -48,11 +49,13 @@ import {
 import { compressAndResizeImage } from '../../services/imageUtils';
 import { CoachPersonalProfile } from './CoachPersonalProfile';
 import { SessionNotificationManager } from '../SessionNotificationManager';
-import { ROLE_LABELS, getEffectiveStudentQuota, getLiveAcademyProfile } from '../../data/mockData';
+import { ROLE_LABELS, getLiveAcademyProfile } from '../../data/mockData';
+import { getStudentCycleSummary } from '../../services/paymentCycleUtils';
 
 interface CoachDashboardProps {
   students: Student[];
   attendances: AttendanceRecord[];
+  payments?: PaymentRecord[];
   schedules: PoolSchedule[];
   coaches: Coach[];
   pricingPackages?: ClassPricingPackage[];
@@ -81,6 +84,7 @@ interface CoachDashboardProps {
 export const CoachDashboard: React.FC<CoachDashboardProps> = ({
   students,
   attendances,
+  payments = [],
   schedules,
   coaches,
   pricingPackages = [],
@@ -208,35 +212,17 @@ export const CoachDashboard: React.FC<CoachDashboardProps> = ({
   const todayAttendances = attendances.filter((att) => att.dateStr === todayStr);
   const displayedAttendances = presenceFilter === 'today' ? todayAttendances : attendances;
 
-  // Quota & Attendance Calculation Helpers (strict isolation per student, matching AdminDashboard)
+  // Quota & Attendance Calculation Helpers (strict isolation per student & active payment cycle)
   const getStudentExecutedAttendance = (st: Student): number => {
-    const logs = attendances.filter((a) => {
-      const isPresent = a.status === 'hadir' || !a.status;
-      if (!isPresent) return false;
-      if (a.studentId) return a.studentId === st.id;
-      if (a.studentBarcode && st.barcode) {
-        return (
-          a.studentBarcode.trim().toUpperCase() === st.barcode.trim().toUpperCase() &&
-          a.studentName?.trim().toLowerCase() === st.name?.trim().toLowerCase()
-        );
-      }
-      return !!a.studentName && a.studentName.trim().toLowerCase() === st.name?.trim().toLowerCase();
-    });
-
-    if (typeof st.manualExecutedSessions === 'number' && st.manualExecutedSessions >= 0) {
-      return Math.max(logs.length, st.manualExecutedSessions);
-    }
-    return logs.length;
+    return getStudentCycleSummary(st, payments, attendances, pricingPackages).activeCycleUsed;
   };
 
   const getStudentEffectiveQuota = (st: Student): number => {
-    return getEffectiveStudentQuota(st, pricingPackages);
+    return getStudentCycleSummary(st, payments, attendances, pricingPackages).activeCycleQuota;
   };
 
   const getStudentRemainingQuota = (st: Student): number => {
-    const total = getStudentEffectiveQuota(st);
-    const executed = getStudentExecutedAttendance(st);
-    return Math.max(0, total - executed);
+    return getStudentCycleSummary(st, payments, attendances, pricingPackages).totalRemainingAllTime;
   };
 
   const getLastAttendance = (studentId: string) => {
@@ -687,6 +673,7 @@ export const CoachDashboard: React.FC<CoachDashboardProps> = ({
         <SessionNotificationManager
           students={students}
           attendances={attendances}
+          payments={payments}
           pricingPackages={pricingPackages}
           notifications={notifications}
           bankAccounts={bankAccounts}

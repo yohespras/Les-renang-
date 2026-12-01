@@ -43,6 +43,10 @@ import {
   initDailyAutoSaveScheduler,
   DailyMidnightSnapshot,
 } from './services/dailyAutoSaveService';
+import {
+  getStudentCycleSummary,
+  resolvePaymentCycleQuota,
+} from './services/paymentCycleUtils';
 
 // Dashboards per Class / Role
 import { useFirestoreSync } from './hooks/useFirestoreSync';
@@ -1186,106 +1190,16 @@ export default function App() {
     syncDeleteSessionNotification(notifId);
   };
 
-  // Add new payment
-  const handleAddPayment = (newPayment: PaymentRecord) => {
-    const updated = [newPayment, ...payments];
-    setPayments(updated);
-    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
-    syncSavePayment(newPayment);
-
-    if (newPayment.status === 'lunas') {
-      const changedNotifs: SessionCompletionNotification[] = sessionNotifications
-        .filter((n) => n.studentId === newPayment.studentId && n.status !== 'paid')
-        .map((n) => ({ ...n, status: 'paid' as const }));
-
-      if (changedNotifs.length > 0) {
-        setSessionNotifications((prev) => {
-          const next = prev.map((n) =>
-            n.studentId === newPayment.studentId && n.status !== 'paid'
-              ? { ...n, status: 'paid' as const }
-              : n
-          );
-          localStorage.setItem('AQUA_SESSION_NOTIFICATIONS', JSON.stringify(next));
-          return next;
-        });
-        changedNotifs.forEach((n) => syncSaveSessionNotification(n));
-      }
-    }
-  };
-
-  // Update payment status (e.g. mark lunas)
-  const handleUpdatePaymentStatus = (paymentId: string, newStatus: 'lunas' | 'menunggu' | 'jatuh_tempo') => {
-    const updated = payments.map((p) => (p.id === paymentId ? { ...p, status: newStatus } : p));
-    setPayments(updated);
-    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
-    const pUpdated = updated.find((p) => p.id === paymentId);
-    if (pUpdated) {
-      syncSavePayment(pUpdated);
-      if (newStatus === 'lunas') {
-        const changedNotifs: SessionCompletionNotification[] = sessionNotifications
-          .filter((n) => n.studentId === pUpdated.studentId && n.status !== 'paid')
-          .map((n) => ({ ...n, status: 'paid' as const }));
-        if (changedNotifs.length > 0) {
-          setSessionNotifications((prev) => {
-            const next = prev.map((n) =>
-              n.studentId === pUpdated.studentId && n.status !== 'paid'
-                ? { ...n, status: 'paid' as const }
-                : n
-            );
-            localStorage.setItem('AQUA_SESSION_NOTIFICATIONS', JSON.stringify(next));
-            return next;
-          });
-          changedNotifs.forEach((n) => syncSaveSessionNotification(n));
-        }
-      }
-    }
-  };
-
-  // Verify uploaded transfer proof and recharge student sessions
-  const handleVerifyPaymentProof = (paymentId: string) => {
-    const payment = payments.find((p) => p.id === paymentId);
-    if (!payment) return;
-
-    const sessionsToAdd = payment.sessionsToAdd || 12;
-
-    const updatedPayments: PaymentRecord[] = payments.map((p) =>
-      p.id === paymentId
-        ? {
-            ...p,
-            status: 'lunas' as const,
-            verifiedAt: new Date().toISOString().split('T')[0],
-            verifiedBy: currentUser?.name || 'Admin',
-          }
-        : p
-    );
-    setPayments(updatedPayments);
-    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updatedPayments));
-
-    const updatedStudents = students.map((s) => {
-      if (s.id === payment.studentId) {
-        return {
-          ...s,
-          remainingQuota: (s.remainingQuota || 0) + sessionsToAdd,
-          totalQuota: (s.totalQuota || 0) + sessionsToAdd,
-        };
-      }
-      return s;
-    });
-    setStudents(updatedStudents);
-    localStorage.setItem('AQUA_STUDENTS', JSON.stringify(updatedStudents));
-    const pVer = updatedPayments.find(p => p.id === paymentId);
-    if (pVer) syncSavePayment(pVer);
-    const sVer = updatedStudents.find(s => s.id === payment.studentId);
-    if (sVer) syncSaveStudent(sVer);
-
+  // Helper: Mark any pending/read completion notifications for this student as paid
+  const markStudentNotificationsPaid = (studentId: string) => {
     const changedNotifs: SessionCompletionNotification[] = sessionNotifications
-      .filter((n) => n.studentId === payment.studentId && n.status !== 'paid')
+      .filter((n) => n.studentId === studentId && n.status !== 'paid')
       .map((n) => ({ ...n, status: 'paid' as const }));
 
     if (changedNotifs.length > 0) {
       setSessionNotifications((prev) => {
         const next = prev.map((n) =>
-          n.studentId === payment.studentId && n.status !== 'paid'
+          n.studentId === studentId && n.status !== 'paid'
             ? { ...n, status: 'paid' as const }
             : n
         );
@@ -1296,20 +1210,271 @@ export default function App() {
     }
   };
 
-  // Update payment details
-  const handleUpdatePayment = (updatedPayment: PaymentRecord) => {
-    const updated = payments.map((p) => (p.id === updatedPayment.id ? updatedPayment : p));
+  // Helper: Re-sync student's totalQuota & remainingQuota after payment additions/changes
+  const reconcileStudentQuotaOnPaymentChange = (
+    studentId: string,
+    prevPaymentsSnapshot: PaymentRecord[],
+    nextPaymentsSnapshot: PaymentRecord[],
+    deltaMode: 'add_lunas' | 'verify_lunas' | 'status_to_lunas' | 'recalculate',
+    targetPayment?: PaymentRecord
+  ) => {
+    const st = students.find((s) => s.id === studentId);
+    if (!st) return;
+
+    const sessionsCount = targetPayment
+      ? resolvePaymentCycleQuota(targetPayment, st, pricingPackages)
+      : 0;
+    const prevLunasForStudent = prevPaymentsSnapshot.filter(
+      (p) => p.studentId === studentId && p.status === 'lunas' && (!targetPayment || p.id !== targetPayment.id)
+    );
+    const prevSummary = getStudentCycleSummary(st, prevPaymentsSnapshot, attendances, pricingPackages);
+    const effectiveTotal = getEffectiveStudentQuota(st, pricingPackages);
+
+    let nextTotalQuota = effectiveTotal;
+    let nextRemainingQuota = prevSummary.totalRemainingAllTime;
+
+    if (deltaMode === 'verify_lunas') {
+      nextTotalQuota = effectiveTotal + sessionsCount;
+      nextRemainingQuota = Math.max(0, prevSummary.totalRemainingAllTime + sessionsCount);
+    } else if (deltaMode === 'add_lunas' || deltaMode === 'status_to_lunas') {
+      const isRenewalOrDepleted =
+        prevLunasForStudent.length >= 1 ||
+        prevSummary.totalRemainingAllTime <= 0 ||
+        (st.remainingQuota ?? 0) <= 0 ||
+        Boolean(targetPayment?.proofUrl);
+
+      if (isRenewalOrDepleted) {
+        nextTotalQuota = effectiveTotal + sessionsCount;
+        nextRemainingQuota = Math.max(0, prevSummary.totalRemainingAllTime + sessionsCount);
+      } else {
+        // First payment covering initial registration package
+        nextTotalQuota = Math.max(effectiveTotal, sessionsCount);
+        const afterSummary = getStudentCycleSummary(
+          { ...st, totalQuota: nextTotalQuota },
+          nextPaymentsSnapshot,
+          attendances,
+          pricingPackages
+        );
+        nextRemainingQuota = afterSummary.totalRemainingAllTime;
+      }
+    } else {
+      const nextSummary = getStudentCycleSummary(st, nextPaymentsSnapshot, attendances, pricingPackages);
+      nextTotalQuota = nextSummary.totalCapacityAllTime;
+      nextRemainingQuota = nextSummary.totalRemainingAllTime;
+    }
+
+    const updatedStudent: Student = {
+      ...st,
+      totalQuota: nextTotalQuota,
+      remainingQuota: nextRemainingQuota,
+    };
+
+    const updatedStudents = students.map((s) => (s.id === st.id ? updatedStudent : s));
+    setStudents(updatedStudents);
+    localStorage.setItem('AQUA_STUDENTS', JSON.stringify(updatedStudents));
+    syncSaveStudent(updatedStudent);
+  };
+
+  // Add new payment
+  const handleAddPayment = (newPayment: PaymentRecord) => {
+    const st = students.find((s) => s.id === newPayment.studentId);
+    const resolvedSessions = resolvePaymentCycleQuota(newPayment, st, pricingPackages);
+    const normalizedPayment: PaymentRecord = {
+      ...newPayment,
+      sessionsToAdd: newPayment.sessionsToAdd && newPayment.sessionsToAdd > 0 ? newPayment.sessionsToAdd : resolvedSessions,
+    };
+
+    const updated = [normalizedPayment, ...payments];
     setPayments(updated);
     localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
-    syncSavePayment(updatedPayment);
+    syncSavePayment(normalizedPayment);
+
+    if (normalizedPayment.status === 'lunas') {
+      reconcileStudentQuotaOnPaymentChange(
+        normalizedPayment.studentId,
+        payments,
+        updated,
+        'add_lunas',
+        normalizedPayment
+      );
+      markStudentNotificationsPaid(normalizedPayment.studentId);
+    }
+  };
+
+  // Update payment status (e.g. mark lunas)
+  const handleUpdatePaymentStatus = (paymentId: string, newStatus: 'lunas' | 'menunggu' | 'jatuh_tempo') => {
+    const prevPayment = payments.find((p) => p.id === paymentId);
+    if (!prevPayment) return;
+
+    const st = students.find((s) => s.id === prevPayment.studentId);
+    const resolvedSessions = resolvePaymentCycleQuota(prevPayment, st, pricingPackages);
+    const updated = payments.map((p) =>
+      p.id === paymentId
+        ? {
+            ...p,
+            status: newStatus,
+            sessionsToAdd: p.sessionsToAdd && p.sessionsToAdd > 0 ? p.sessionsToAdd : resolvedSessions,
+          }
+        : p
+    );
+    setPayments(updated);
+    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
+
+    const pUpdated = updated.find((p) => p.id === paymentId);
+    if (pUpdated) {
+      syncSavePayment(pUpdated);
+      if (prevPayment.status !== 'lunas' && newStatus === 'lunas') {
+        reconcileStudentQuotaOnPaymentChange(
+          pUpdated.studentId,
+          payments,
+          updated,
+          'status_to_lunas',
+          pUpdated
+        );
+        markStudentNotificationsPaid(pUpdated.studentId);
+      } else if (prevPayment.status === 'lunas' && newStatus !== 'lunas') {
+        // Revert the quota added by this lunas invoice cleanly
+        if (st) {
+          const updatedTotal = Math.max(
+            getEffectiveStudentQuota(
+              { ...st, totalQuota: Math.max(0, (st.totalQuota || 0) - resolvedSessions) },
+              pricingPackages
+            ),
+            updated
+              .filter((p) => p.studentId === st.id && p.status === 'lunas')
+              .reduce((sum, p) => sum + resolvePaymentCycleQuota(p, st, pricingPackages), 0)
+          );
+          const nextSummary = getStudentCycleSummary(
+            { ...st, totalQuota: updatedTotal },
+            updated,
+            attendances,
+            pricingPackages
+          );
+          const revertedStudent: Student = {
+            ...st,
+            totalQuota: nextSummary.totalCapacityAllTime,
+            remainingQuota: nextSummary.totalRemainingAllTime,
+          };
+          const updatedStudents = students.map((s) => (s.id === st.id ? revertedStudent : s));
+          setStudents(updatedStudents);
+          localStorage.setItem('AQUA_STUDENTS', JSON.stringify(updatedStudents));
+          syncSaveStudent(revertedStudent);
+        }
+      }
+    }
+  };
+
+  // Verify uploaded transfer proof and recharge student sessions
+  const handleVerifyPaymentProof = (paymentId: string) => {
+    const payment = payments.find((p) => p.id === paymentId);
+    if (!payment || payment.status === 'lunas') return;
+
+    const st = students.find((s) => s.id === payment.studentId);
+    const sessionsToAdd = resolvePaymentCycleQuota(payment, st, pricingPackages);
+
+    const updatedPayments: PaymentRecord[] = payments.map((p) =>
+      p.id === paymentId
+        ? {
+            ...p,
+            status: 'lunas' as const,
+            sessionsToAdd,
+            verifiedAt: new Date().toISOString().split('T')[0],
+            verifiedBy: currentUser?.name || 'Admin',
+          }
+        : p
+    );
+    setPayments(updatedPayments);
+    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updatedPayments));
+
+    const pVer = updatedPayments.find((p) => p.id === paymentId);
+    if (pVer) syncSavePayment(pVer);
+
+    reconcileStudentQuotaOnPaymentChange(
+      payment.studentId,
+      payments,
+      updatedPayments,
+      'verify_lunas',
+      pVer
+    );
+    markStudentNotificationsPaid(payment.studentId);
+  };
+
+  // Update payment details
+  const handleUpdatePayment = (updatedPayment: PaymentRecord) => {
+    const prevPayment = payments.find((p) => p.id === updatedPayment.id);
+    const st = students.find((s) => s.id === updatedPayment.studentId);
+    const resolvedSessions = resolvePaymentCycleQuota(updatedPayment, st, pricingPackages);
+    const normalized: PaymentRecord = {
+      ...updatedPayment,
+      sessionsToAdd:
+        updatedPayment.sessionsToAdd && updatedPayment.sessionsToAdd > 0
+          ? updatedPayment.sessionsToAdd
+          : resolvedSessions,
+    };
+
+    const updated = payments.map((p) => (p.id === normalized.id ? normalized : p));
+    setPayments(updated);
+    localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
+    syncSavePayment(normalized);
+
+    if (prevPayment && prevPayment.status !== 'lunas' && normalized.status === 'lunas') {
+      reconcileStudentQuotaOnPaymentChange(
+        normalized.studentId,
+        payments,
+        updated,
+        'status_to_lunas',
+        normalized
+      );
+      markStudentNotificationsPaid(normalized.studentId);
+    } else if (normalized.status === 'lunas' && st) {
+      reconcileStudentQuotaOnPaymentChange(
+        normalized.studentId,
+        payments,
+        updated,
+        'recalculate',
+        normalized
+      );
+    }
   };
 
   // Delete payment
   const handleDeletePayment = (paymentId: string) => {
+    const target = payments.find((p) => p.id === paymentId);
     const updated = payments.filter((p) => p.id !== paymentId);
     setPayments(updated);
     localStorage.setItem('AQUA_PAYMENTS', JSON.stringify(updated));
     syncDeletePayment(paymentId);
+
+    if (target && target.status === 'lunas') {
+      const st = students.find((s) => s.id === target.studentId);
+      if (st) {
+        const deletedQuota = resolvePaymentCycleQuota(target, st, pricingPackages);
+        const reducedTotal = Math.max(
+          getEffectiveStudentQuota(
+            { ...st, totalQuota: Math.max(0, (st.totalQuota || 0) - deletedQuota) },
+            pricingPackages
+          ),
+          updated
+            .filter((p) => p.studentId === st.id && p.status === 'lunas')
+            .reduce((sum, p) => sum + resolvePaymentCycleQuota(p, st, pricingPackages), 0)
+        );
+        const nextSummary = getStudentCycleSummary(
+          { ...st, totalQuota: reducedTotal },
+          updated,
+          attendances,
+          pricingPackages
+        );
+        const nextStudent: Student = {
+          ...st,
+          totalQuota: nextSummary.totalCapacityAllTime,
+          remainingQuota: nextSummary.totalRemainingAllTime,
+        };
+        const updatedStudents = students.map((s) => (s.id === st.id ? nextStudent : s));
+        setStudents(updatedStudents);
+        localStorage.setItem('AQUA_STUDENTS', JSON.stringify(updatedStudents));
+        syncSaveStudent(nextStudent);
+      }
+    }
   };
 
   // Add new app user
@@ -1972,6 +2137,7 @@ export default function App() {
           <CoachDashboard
             students={students}
             attendances={attendances}
+            payments={payments}
             schedules={schedules}
             coaches={coaches}
             pricingPackages={pricingPackages}
@@ -2050,21 +2216,9 @@ export default function App() {
         academyProfile={academyProfile}
         onUpdateAcademyProfile={handleUpdateAcademyProfile}
         finishedStudentsCount={
-          students.filter((s) => {
-            const total = getEffectiveStudentQuota(s, pricingPackages);
-            const logsCount = attendances.filter(
-              (a) =>
-                (a.studentId === s.id ||
-                  (s.barcode && a.studentBarcode === s.barcode) ||
-                  a.studentName.trim().toLowerCase() === s.name.trim().toLowerCase()) &&
-                (a.status === 'hadir' || !a.status)
-            ).length;
-            const exec =
-              typeof s.manualExecutedSessions === 'number'
-                ? Math.max(logsCount, s.manualExecutedSessions)
-                : logsCount;
-            return Math.max(0, total - exec) <= 0 || (s.remainingQuota !== undefined && s.remainingQuota <= 0);
-          }).length
+          students.filter((s) =>
+            getStudentCycleSummary(s, payments, attendances, pricingPackages).isActiveCycleDepleted
+          ).length
         }
         pendingNotificationsCount={
           currentStudent
@@ -2136,6 +2290,8 @@ export default function App() {
           onClose={() => setIsScannerOpen(false)}
           students={students}
           attendances={attendances}
+          payments={payments}
+          pricingPackages={pricingPackages}
           onAttendanceRecorded={handleAttendanceRecorded}
           activeCoachName={
             (currentUser?.role === 'pelatih' ? currentUser.name : undefined) ||

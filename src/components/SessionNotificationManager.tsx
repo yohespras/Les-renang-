@@ -7,6 +7,7 @@ import {
   NotificationAttendanceDateItem,
   BankAccountInfo,
   AcademyProfile,
+  PaymentRecord,
 } from '../types';
 import {
   ROLE_LABELS,
@@ -14,9 +15,9 @@ import {
   OFFICIAL_BANK_ACCOUNTS,
   DEFAULT_NOTIFICATION_TITLE,
   DEFAULT_NOTIFICATION_TEMPLATE,
-  getEffectiveStudentQuota,
   getLiveAcademyProfile,
 } from '../data/mockData';
+import { getStudentCycleSummary } from '../services/paymentCycleUtils';
 import {
   Bell,
   Send,
@@ -47,6 +48,7 @@ import {
 interface SessionNotificationManagerProps {
   students: Student[];
   attendances: AttendanceRecord[];
+  payments?: PaymentRecord[];
   pricingPackages?: ClassPricingPackage[];
   notifications: SessionCompletionNotification[];
   bankAccounts?: BankAccountInfo[];
@@ -104,6 +106,7 @@ const formatWhatsAppPhone = (raw?: string): string | null => {
 export const SessionNotificationManager: React.FC<SessionNotificationManagerProps> = ({
   students = [],
   attendances = [],
+  payments = [],
   pricingPackages = [],
   notifications = [],
   bankAccounts = [],
@@ -177,45 +180,24 @@ export const SessionNotificationManager: React.FC<SessionNotificationManagerProp
     setTimeout(() => setFeedbackBanner(null), 5000);
   };
 
-  // Isolate strictly per student attendance records with status 'hadir'
-  const getStudentAttendanceItems = (st: Student): NotificationAttendanceDateItem[] => {
-    const logs = attendances.filter((a) => {
-      const isPresent = a.status === 'hadir' || !a.status;
-      if (!isPresent) return false;
-      if (a.studentId) return a.studentId === st.id;
-      if (a.studentBarcode && st.barcode) {
-        return (
-          a.studentBarcode.trim().toUpperCase() === st.barcode.trim().toUpperCase() &&
-          a.studentName?.trim().toLowerCase() === st.name?.trim().toLowerCase()
-        );
-      }
-      return !!a.studentName && a.studentName.trim().toLowerCase() === st.name?.trim().toLowerCase();
-    });
-
-    return [...logs]
-      .sort((a, b) => `${a.dateStr} ${a.timeStr}`.localeCompare(`${b.dateStr} ${b.timeStr}`))
-      .map((a) => ({
+  // Isolate strictly per student and per active billing cycle attendance records
+  const getStudentQuotaStats = (st: Student) => {
+    const summary = getStudentCycleSummary(st, payments, attendances, effectivePackages);
+    const dateItems: NotificationAttendanceDateItem[] = summary.activeCycleAttendanceRecords.map(
+      (a) => ({
         dateStr: a.dateStr,
         timeStr: a.timeStr,
         poolLane: a.poolLane,
         coachName: a.coachName,
         status: a.status || 'hadir',
-      }));
-  };
+      })
+    );
 
-  const getStudentQuotaStats = (st: Student) => {
-    const dateItems = getStudentAttendanceItems(st);
-    const totalQuota = getEffectiveStudentQuota(st, effectivePackages);
-    const executedSessions =
-      typeof st.manualExecutedSessions === 'number'
-        ? Math.max(dateItems.length, st.manualExecutedSessions)
-        : dateItems.length;
-    const remainingQuota = Math.max(0, totalQuota - executedSessions);
     return {
       dateItems,
-      totalQuota,
-      executedSessions,
-      remainingQuota,
+      totalQuota: summary.activeCycleQuota,
+      executedSessions: summary.activeCycleUsed,
+      remainingQuota: summary.totalRemainingAllTime,
     };
   };
 
@@ -463,7 +445,7 @@ export const SessionNotificationManager: React.FC<SessionNotificationManagerProp
 
   const finishedStudents = useMemo(
     () => students.filter((s) => getStudentQuotaStats(s).remainingQuota <= 0),
-    [students, attendances, pricingPackages]
+    [students, attendances, payments, pricingPackages]
   );
 
   const almostFinishedStudents = useMemo(
@@ -472,7 +454,7 @@ export const SessionNotificationManager: React.FC<SessionNotificationManagerProp
         const rem = getStudentQuotaStats(s).remainingQuota;
         return rem > 0 && rem <= 2;
       }),
-    [students, attendances, pricingPackages]
+    [students, attendances, payments, pricingPackages]
   );
 
   const handleBulkSendFinished = () => {

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Student, AttendanceRecord, UserRole } from '../types';
+import { Student, AttendanceRecord, UserRole, PaymentRecord, ClassPricingPackage } from '../types';
 import { playBarcodeBeep } from '../services/audioBeep';
+import { getStudentCycleSummary } from '../services/paymentCycleUtils';
 import { CameraBarcodeScanner } from './CameraBarcodeScanner';
 import {
   X,
@@ -25,6 +26,8 @@ interface BarcodeScannerModalProps {
   onClose: () => void;
   students: Student[];
   attendances?: AttendanceRecord[];
+  payments?: PaymentRecord[];
+  pricingPackages?: ClassPricingPackage[];
   onAttendanceRecorded: (record: AttendanceRecord, updatedStudent?: Student) => void;
   activeCoachName?: string;
   activeCoachId?: string;
@@ -35,6 +38,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onClose,
   students,
   attendances = [],
+  payments = [],
+  pricingPackages = [],
   onAttendanceRecorded,
   activeCoachName = 'Coach Hendra Gunawan',
   activeCoachId = 'c1',
@@ -178,15 +183,16 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       return;
     }
 
-    // Check quota for all swimming classes
-    const effectiveTotal = matched.totalQuota > 0 ? matched.totalQuota : 12;
-    const currentRemaining = typeof matched.remainingQuota === 'number' ? matched.remainingQuota : effectiveTotal;
+    // Check quota using chronological payment cycles + existing quota
+    const cycleSummary = getStudentCycleSummary(matched, payments, attendances, pricingPackages);
+    const effectiveTotal = cycleSummary.totalCapacityAllTime;
+    const currentRemaining = cycleSummary.totalRemainingAllTime;
 
     if (currentRemaining <= 0) {
       playBarcodeBeep(false);
       setScanResult({
         success: false,
-        message: `Kuota sesi renang ${matched.name} telah habis (0/${effectiveTotal}). Harap lakukan perpanjangan paket pertemuan.`,
+        message: `Kuota sesi renang ${matched.name} telah habis (0/${cycleSummary.activeCycleQuota}). Harap lakukan perpanjangan paket pertemuan.`,
         student: matched,
         source,
       });
